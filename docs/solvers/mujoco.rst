@@ -757,6 +757,10 @@ damping-ratio placeholder with the resulting coefficient and initializes zero en
 Subsequent gain edits use the joint-target arrays and
 :attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES` as usual.
 
+Joint-target drives do not filter their target, so the MJCF importer ignores
+``timeconst`` of such a position actuator with a warning. Import the model with
+``ctrl_direct=True`` to keep the filter.
+
 The full MuJoCo general-actuator model (arbitrary gain/bias/dynamics types
 and parameters, explicit transmission targets, ctrl/force/act ranges) is
 only reachable through the ``mujoco`` :ref:`custom-attribute namespace <mujoco-custom-attributes>`.

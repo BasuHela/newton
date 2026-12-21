@@ -2722,6 +2722,80 @@ class TestMjcfSlideCoordinateScale(unittest.TestCase):
         np.testing.assert_array_equal(solver.mj_model.actuator_actearly, native_model.actuator_actearly)
         np.testing.assert_array_equal(solver.mj_model.actuator_dyntype, native_model.actuator_dyntype)
 
+    @requires(*MUJOCO_MODULES)
+    def test_position_timeconst_matches_native_mujoco(self):
+        """Filter the control of position actuators that author ``timeconst``."""
+        mjcf = """
+        <mujoco>
+            <option integrator="Euler" gravity="0 0 0"/>
+            <default>
+                <default class="filtered"><position kp="40" kv="4" timeconst="0.05"/></default>
+            </default>
+            <worldbody>
+                <body>
+                    <joint name="slide" type="slide"/>
+                    <geom type="sphere" size="0.1" mass="1"/>
+                </body>
+            </worldbody>
+            <tendon><fixed name="tendon"><joint joint="slide" coef="1"/></fixed></tendon>
+            <actuator>
+                <position joint="slide" kp="20" kv="2" timeconst="0.1"/>
+                <position class="filtered" joint="slide"/>
+                <position class="filtered" joint="slide" timeconst="0"/>
+                <position class="filtered" tendon="tendon"/>
+                <position joint="slide" kp="20"/>
+            </actuator>
+        </mujoco>
+        """
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        native_model = mujoco.MjModel.from_xml_string(mjcf)
+        native_data = mujoco.MjData(native_model)
+        native_data.ctrl[:] = 0.5
+        mujoco.mj_step(native_model, native_data, 100)
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf(mjcf, ctrl_direct=True)
+        model = builder.finalize(device="cpu")
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
+                np.testing.assert_array_equal(solver.mj_model.actuator_dyntype, native_model.actuator_dyntype)
+                filtered = native_model.actuator_dyntype != mujoco.mjtDyn.mjDYN_NONE
+                np.testing.assert_array_equal(filtered, [True, True, False, True, False])
+                np.testing.assert_allclose(
+                    solver.mj_model.actuator_dynprm[filtered], native_model.actuator_dynprm[filtered]
+                )
+                state_0, state_1, control = model.state(), model.state(), model.control()
+                control.mujoco.ctrl.fill_(0.5)
+                for _ in range(100):
+                    solver.step(state_0, state_1, control, None, native_model.opt.timestep)
+                    state_0, state_1 = state_1, state_0
+                np.testing.assert_allclose(state_0.joint_q.numpy(), native_data.qpos, rtol=1.0e-4)
+
+    def test_position_timeconst_warns_for_joint_targets(self):
+        """Report that a joint-target drive drops ``timeconst``, and reject a negative one as MuJoCo does."""
+        mjcf = """
+        <mujoco>
+            <worldbody>
+                <body>
+                    <joint name="slide" type="slide"/>
+                    <geom type="sphere" size="0.1" mass="1"/>
+                </body>
+            </worldbody>
+            <actuator><position name="servo" joint="slide" kp="20" timeconst="{timeconst}"/></actuator>
+        </mujoco>
+        """
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        with self.assertLogs("newton", level="WARNING") as logs:
+            builder.add_mjcf(mjcf.format(timeconst=0.1))
+        self.assertIn("Ignoring timeconst=0.1 of position actuator 'servo'", "\n".join(logs.output))
+        self.assertEqual(builder.joint_target_ke, [20.0])
+
+        with self.assertRaisesRegex(ValueError, "timeconst must be nonnegative"):
+            newton.ModelBuilder().add_mjcf(mjcf.format(timeconst=-0.1))
+
     def test_slide_range_and_ref_scale_together(self):
         """Scale slide range and reference while retaining angular ranges."""
         mjcf = """

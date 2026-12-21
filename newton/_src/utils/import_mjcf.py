@@ -36,7 +36,7 @@ from ..solvers.mujoco.constants import (
     SOLREF_MODE_MJCF_DEFAULT,
     SOLREF_MODE_RAW,
 )
-from ..solvers.mujoco.enums import EqType, _ActuatorGainType
+from ..solvers.mujoco.enums import EqType, _ActuatorDynamicsType, _ActuatorGainType
 from ..solvers.mujoco.equality import _add_equality_constraint
 from ..solvers.mujoco.solver_mujoco import SolverMuJoCo
 from ..solvers.mujoco.utils import (
@@ -4849,8 +4849,18 @@ def parse_mjcf(
                 elif dampratio > 0.0:
                     # Store unresolved dampratio in biasprm[2] (USD convention).
                     biasprm = vec10(0.0, -kp, dampratio, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                position_timeconst = parse_float(merged_attrib, "timeconst", 0.0)
+                if position_timeconst < 0.0:
+                    raise ValueError("MJCF position actuator timeconst must be nonnegative.")
                 ctrlrange_is_derived = inherit_actuator_range(merged_attrib, joint_name, qd_start, "ctrl")
                 if ctrl_source_val == SolverMuJoCo.CtrlSource.JOINT_TARGET:
+                    if position_timeconst > 0.0:
+                        logger.warning(
+                            "Ignoring timeconst=%s of position actuator '%s': joint-target drives do not filter "
+                            "their target. Pass ctrl_direct=True to keep the filter.",
+                            position_timeconst,
+                            act_name,
+                        )
                     for i in range(total_dofs):
                         dof_idx = qd_start + i
                         builder.joint_target_ke[dof_idx] = kp
@@ -4947,6 +4957,15 @@ def parse_mjcf(
             if actuator_type == "muscle":
                 parsed_attrs["mujoco:actuator_dynprm"] = vec10(
                     float(timeconst[0]), float(timeconst[1]), tausmooth, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+                )
+            elif (
+                actuator_type == "position"
+                and position_timeconst > 0.0
+                and ctrl_source_val == SolverMuJoCo.CtrlSource.CTRL_DIRECT
+            ):
+                parsed_attrs["mujoco:actuator_dyntype"] = int(_ActuatorDynamicsType.FILTER_EXACT)
+                parsed_attrs["mujoco:actuator_dynprm"] = vec10(
+                    position_timeconst, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
                 )
             is_dcmotor = actuator_type == "dcmotor" or (
                 actuator_type == "general" and parsed_attrs.get("mujoco:actuator_gaintype") == _ActuatorGainType.DCMOTOR
