@@ -11873,6 +11873,70 @@ class TestMjcfSharedActuatorDefaults(unittest.TestCase):
                     getattr(actual, f"actuator_{field}"), getattr(expected, f"actuator_{field}"), atol=1e-7
                 )
 
+    def test_actuator_defaults_across_tags_match_native(self):
+        """Inherit gains, biases and activation from a default class that another actuator tag wrote."""
+        import mujoco
+
+        muscle_prm = "0.7 1.1 30 150 0.4 1.5 1.4 1.2 1.1"
+        cases = (
+            # name, content of the default class, actuator tag, attributes of the actuator
+            ("general from muscle", '<muscle scale="99" timeconst="0.02 0.05"/>', "general", ""),
+            ("general from position", '<position kp="40" kv="3"/>', "general", ""),
+            ("general from position, own gain", '<position kp="40" kv="3"/>', "general", 'gainprm="9"'),
+            ("general from position with dampratio", '<position kp="40" dampratio="1"/>', "general", ""),
+            ("general from position with filter", '<position kp="40" timeconst="0.2"/>', "general", ""),
+            ("general from velocity", '<velocity kv="7"/>', "general", ""),
+            ("general from intvelocity", '<intvelocity kp="6" kv="2" actrange="-1 1"/>', "general", ""),
+            ("general from damper", '<damper kv="2" ctrlrange="0 1"/>', "general", ""),
+            ("general from adhesion", '<adhesion gain="5" ctrlrange="0 1"/>', "general", ""),
+            ("position from general", '<general gainprm="400" biasprm="0 -200 -100"/>', "position", ""),
+            ("position from general, own kp", '<general gainprm="400" biasprm="0 -200 -100"/>', "position", 'kp="5"'),
+            ("position from general with dampratio", '<general gainprm="50" biasprm="0 -50 1"/>', "position", ""),
+            ("velocity from general", '<general gainprm="400"/>', "velocity", ""),
+            ("damper from general", '<general gaintype="affine" gainprm="0 0 -6"/>', "damper", 'ctrlrange="0 1"'),
+            ("damper without kv", '<motor gear="2"/>', "damper", 'ctrlrange="0 1"'),
+            (
+                "muscle from general",
+                f'<general gaintype="muscle" gainprm="{muscle_prm}" dynprm="0.02 0.05 0.1"/>',
+                "muscle",
+                "",
+            ),
+            ("position after general", '<general gainprm="400"/><position ctrlrange="0 1"/>', "position", ""),
+            ("general from position after general", '<position kp="40"/><general gear="2"/>', "general", ""),
+            ("dampratio replaces kv", '<position kp="9" kv="3"/>', "position", 'dampratio="1"'),
+            ("kv replaces dampratio", '<position kp="9" dampratio="1"/>', "position", 'kv="2"'),
+        )
+        # The nested class inherits everything, or continues from its parent with a <general> of its own.
+        for nested in ("", '<general ctrlrange="0 1"/>'):
+            defaults, actuators, names = "", "", []
+            for i, (name, content, tag, attributes) in enumerate(cases):
+                if nested and tag != "general":
+                    continue
+                names.append(name)
+                defaults += f'<default class="c{i}">{content}<default class="n{i}">{nested}</default></default>'
+                actuators += f'<{tag} joint="j" class="c{i}" {attributes}/><{tag} joint="j" class="n{i}" {attributes}/>'
+            mjcf = f"""<mujoco>
+            <default>{defaults}</default>
+            <worldbody>
+                <body><joint name="j" type="slide" range="-1 1"/><geom size="0.1"/></body>
+            </worldbody>
+            <actuator>{actuators}</actuator>
+        </mujoco>"""
+            expected = mujoco.MjModel.from_xml_string(mjcf)
+            builder = newton.ModelBuilder()
+            builder.add_mjcf(mjcf, ctrl_direct=True)
+            actual = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_cpu=True).mj_model
+            self.assertEqual(actual.nu, expected.nu)
+            for field in ("gaintype", "biastype", "dyntype", "gainprm", "biasprm", "dynprm", "actrange", "ctrlrange"):
+                for i in range(expected.nu):
+                    with self.subTest(case=names[i // 2], nested=i % 2 == 1, nested_default=nested, field=field):
+                        np.testing.assert_allclose(
+                            getattr(actual, f"actuator_{field}")[i],
+                            getattr(expected, f"actuator_{field}")[i],
+                            rtol=1e-6,
+                            atol=1e-7,
+                        )
+
     def test_shortcut_limit_resets_match_native(self):
         """Clear inherited limits where native shortcut defaults overwrite them."""
         import mujoco

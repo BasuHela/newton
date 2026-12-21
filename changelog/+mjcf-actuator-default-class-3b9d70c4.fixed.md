@@ -1,0 +1,1 @@
+Inherit MJCF actuator gains, biases and activation across actuator tags in a default class, as MuJoCo does. For example, `<general class="muscle">` now becomes a muscle when the class sets `<muscle>`. A `<damper>` without `kv` no longer adds damping.

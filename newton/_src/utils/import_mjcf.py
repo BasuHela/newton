@@ -128,6 +128,122 @@ def _parse_actuator_float(text: str) -> float:
     return float(text)
 
 
+# Attributes that MuJoCo turns into a shortcut's gain, bias and activation parameters.
+_ACTUATOR_SHORTCUT_PARAMETERS = frozenset(
+    {"kp", "kv", "dampratio", "timeconst", "inheritrange", "gain", "tausmooth"}
+    | {"range", "force", "scale", "lmin", "lmax", "vmax", "fpmax", "fvmax"}
+)
+_MUSCLE_GAIN_ATTRIBUTES = ("force", "scale", "lmin", "lmax", "vmax", "fpmax", "fvmax")
+_MUSCLE_GAIN_DEFAULTS = (-1.0, 200.0, 0.5, 1.6, 1.5, 1.3, 1.2)
+
+
+def _actuator_floats(attrib: dict[str, str], key: str, defaults: Sequence[float]) -> list[float]:
+    values = [_parse_actuator_float(value) for value in attrib.get(key, "").split()]
+    return values + list(defaults[len(values) :])
+
+
+def _shortcut_to_general(tag: str, attrib: dict[str, str]) -> dict[str, str]:
+    """Convert the default attributes of an actuator shortcut to those of ``<general>``."""
+    general = {key: value for key, value in attrib.items() if key not in _ACTUATOR_SHORTCUT_PARAMETERS}
+    gain, bias, dyn = [0.0] * 10, [0.0] * 10, [0.0] * 10
+    gain[0] = dyn[0] = 1.0
+    gaintype, biastype, dyntype = "fixed", "none", "none"
+    (kv,) = _actuator_floats(attrib, "kv", (1.0 if tag == "velocity" else 0.0,))
+    if tag in {"position", "intvelocity"}:
+        (kp,) = _actuator_floats(attrib, "kp", (1.0,))
+        (dampratio,) = _actuator_floats(attrib, "dampratio", (0.0,))
+        (timeconst,) = _actuator_floats(attrib, "timeconst", (0.0,))
+        gain[0], bias[1], bias[2] = kp, -kp, -kv if kv > 0.0 else dampratio
+        biastype = "affine"
+        if timeconst > 0.0:
+            dyn[0], dyntype = timeconst, "filterexact"
+        if tag == "intvelocity":
+            dyntype = "integrator"
+    elif tag == "velocity":
+        gain[0], bias[2] = kv, -kv
+        biastype = "affine"
+    elif tag == "damper":
+        gain[0], gain[2] = 0.0, -kv
+        gaintype = "affine"
+    elif tag == "adhesion":
+        gain[:1] = _actuator_floats(attrib, "gain", (1.0,))
+    elif tag == "muscle":
+        gain[:2] = _actuator_floats(attrib, "range", (0.75, 1.05))
+        for i, (key, default) in enumerate(zip(_MUSCLE_GAIN_ATTRIBUTES, _MUSCLE_GAIN_DEFAULTS, strict=True), start=2):
+            gain[i : i + 1] = _actuator_floats(attrib, key, (default,))
+        bias = gain
+        dyn[:2] = _actuator_floats(attrib, "timeconst", (0.01, 0.04))
+        dyn[2:3] = _actuator_floats(attrib, "tausmooth", (0.0,))
+        gaintype = biastype = dyntype = "muscle"
+    elif tag != "motor":
+        return general
+    general |= {"gaintype": gaintype, "biastype": biastype, "dyntype": dyntype}
+    return general | {
+        key: " ".join(map(repr, values)) for key, values in (("gainprm", gain), ("biasprm", bias), ("dynprm", dyn))
+    }
+
+
+def _general_to_shortcut(tag: str, attrib: dict[str, str]) -> dict[str, str] | None:
+    """Convert the default attributes of ``<general>`` to those of a shortcut.
+
+    Returns:
+        The attributes, or ``None`` if the shortcut does not inherit from this gain type.
+    """
+    if attrib.get("gaintype", "fixed") != {"damper": "affine", "muscle": "muscle"}.get(tag, "fixed"):
+        return None
+    padding = [0.0] * 9
+    gain = _actuator_floats(attrib, "gainprm", [1.0, *padding])
+    bias = _actuator_floats(attrib, "biasprm", [0.0, *padding])
+    dyn = _actuator_floats(attrib, "dynprm", [1.0, *padding])
+    parameters: dict[str, Any] = {}
+    if tag in {"position", "intvelocity"}:
+        parameters["kp"] = gain[0]
+        if bias[2] < 0.0:
+            parameters["kv"] = -bias[2]
+        elif bias[2] > 0.0:
+            parameters["dampratio"] = bias[2]
+        if attrib.get("dyntype") == "filterexact":
+            parameters["timeconst"] = dyn[0]
+    elif tag == "velocity":
+        parameters["kv"] = gain[0]
+    elif tag == "damper":
+        parameters["kv"] = -gain[2]
+    elif tag == "adhesion":
+        parameters["gain"] = gain[0]
+    elif tag == "muscle":
+        parameters = dict(zip(_MUSCLE_GAIN_ATTRIBUTES, gain[2:9], strict=True))
+        parameters |= {"range": f"{gain[0]} {gain[1]}", "timeconst": f"{dyn[0]} {dyn[1]}", "tausmooth": dyn[2]}
+    return {key: str(value) for key, value in parameters.items()}
+
+
+def _inherited_actuator_attrib(written: Sequence[dict[str, dict[str, str]]], tag: str) -> dict[str, str]:
+    """Find the attributes that an actuator inherits from its default class.
+
+    A MuJoCo class has one default actuator, which every actuator tag writes to. ``<general>`` inherits all of it.
+    A shortcut inherits from the nearest class whose default was written with the same tag or a matching ``<general>``.
+    Unlike in MuJoCo, tags written in the same class keep their own attributes.
+
+    Args:
+        written: Attributes of each actuator tag that a class writes, in order, from the root class to the actuator's.
+        tag: Tag of the actuator.
+
+    Returns:
+        The inherited attributes, in terms of ``tag``.
+    """
+    for attribs in reversed(written):
+        if not attribs:
+            continue
+        if tag in attribs:
+            return attribs[tag]
+        last_tag, attrib = next(reversed(attribs.items()))
+        if tag == "general":
+            return _shortcut_to_general(last_tag, attrib)
+        inherited = _general_to_shortcut(tag, attrib) if last_tag == "general" else None
+        if inherited is not None:
+            return inherited
+    return {}
+
+
 def _resolve_dcmotor_parameters(root: ET.Element) -> dict[ET.Element, dict[str, str]]:
     # Scalar torque limits need no native backend. Current limits depend on the
     # motor constant MuJoCo infers from the full default hierarchy.
@@ -1188,6 +1304,8 @@ def parse_mjcf(
     joint_filter_parent = None if filter_parent else False
 
     class_defaults = {"__all__": {}}
+    # Actuator defaults written by each class and its ancestors, see _inherited_actuator_attrib().
+    written_actuators: dict[str, list[dict[str, dict[str, str]]]] = {"__all__": [{}]}
 
     def material_attrib(element: ET.Element) -> dict:
         attrib = element.attrib.copy()
@@ -1230,6 +1348,7 @@ def parse_mjcf(
         # Root sections add up, for example those of included files.
         defaults = dict(class_defaults.get(class_name) or class_defaults[parent or "__all__"])
         class_defaults[class_name] = defaults
+        written = written_actuators.setdefault(class_name, [*written_actuators[parent or "__all__"], {}])
         for child in node:
             if child.tag == "default":
                 continue
@@ -1240,14 +1359,24 @@ def parse_mjcf(
                 shared |= shortcut_default_resets(child)
                 defaults["actuator"] = merge_attrib(defaults.get("actuator", {}), shared, tag="actuator")
                 attrib = {key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS}
-            elif child.tag == "material":
+                attrib = merge_attrib(_inherited_actuator_attrib(written, child.tag), attrib, tag=child.tag)
+                written[-1].pop(child.tag, None)
+                written[-1][child.tag] = attrib
+                continue
+            if child.tag == "material":
                 attrib = material_attrib(child)
             defaults[child.tag] = merge_attrib(defaults.get(child.tag, {}), attrib, tag=child.tag)
+        for tag in _MJCF_ACTUATOR_DEFAULT_TAGS:
+            defaults[tag] = _inherited_actuator_attrib(written, tag)
         for child in node.findall("default"):
             parse_default(child, class_name)
 
     def merge_attrib(default_attrib: dict, incoming_attrib: dict, *, tag: str | None = None) -> dict:
         attrib = default_attrib.copy()
+        if tag in {"position", "intvelocity"} and (incoming_attrib.get("kv") or incoming_attrib.get("dampratio")):
+            # Either one replaces the inherited damping.
+            attrib.pop("kv", None)
+            attrib.pop("dampratio", None)
         for key, value in incoming_attrib.items():
             if key in attrib and key in _MJCF_PARTIAL_VECTORS.get(tag, ()):
                 # MuJoCo overrides only the supplied prefix of these vectors.
@@ -4891,7 +5020,7 @@ def parse_mjcf(
                 biasprm = vec10(*muscle_params, 0.0)
 
             elif actuator_type == "damper":
-                kv = parse_float(merged_attrib, "kv", 1.0)
+                kv = parse_float(merged_attrib, "kv", 0.0)
                 gainprm = vec10(0.0, 0.0, -kv, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                 biasprm = vec10(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
