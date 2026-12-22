@@ -545,6 +545,38 @@ def test_joint_dof_mask_validation(test, device):
             )
 
 
+def test_sampler_free_base_joint_limits(test, device):
+    """Seeds must respect each hinge's own limits when a quaternion joint shifts coordinates against DOFs."""
+    limits = np.array([[0.5, 1.0], [-2.0, -1.5], [0.1, 0.2]], dtype=np.float32)
+    builder = newton.ModelBuilder()
+    parent = builder.add_link(mass=1.0)
+    joints = [builder.add_joint_free(parent)]
+    for lower, upper in limits:
+        link = builder.add_link(mass=1.0)
+        joints.append(builder.add_joint_revolute(parent, link, limit_lower=lower, limit_upper=upper))
+        parent = link
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+
+    n_problems, n_seeds = 2, 4
+    q_in = np.zeros((n_problems, model.joint_coord_count), dtype=np.float32)
+    q_in[:, :7] = [[1.0, 2.0, 3.0, 0.0, 0.0, 0.6, 0.8], [-1.0, 0.0, 0.5, 0.8, 0.0, 0.0, 0.6]]
+    q_in[:, 7:] = limits.mean(axis=1)
+    joint_q = wp.array(q_in, dtype=wp.float32, device=device)
+    target = wp.zeros(n_problems, dtype=wp.vec3, device=device)
+    objective = ik.IKObjectivePosition(link_index=parent, link_offset=wp.vec3(0.0), target_positions=target)
+
+    for sampler in (ik.IKSampler.GAUSS, ik.IKSampler.UNIFORM, ik.IKSampler.ROBERTS):
+        with test.subTest(sampler=sampler.value):
+            solver = ik.IKSolver(model, n_problems, [objective], sampler=sampler, n_seeds=n_seeds)
+            solver.step(joint_q, wp.empty_like(joint_q), iterations=0)
+            seeds = solver.joint_q.numpy()
+            hinges = seeds[:, 7:]
+            test.assertTrue(np.all(hinges >= limits[:, 0]) and np.all(hinges <= limits[:, 1]), msg=str(hinges))
+            if sampler is not ik.IKSampler.GAUSS:
+                assert_np_equal(seeds[:, :7], np.repeat(q_in[:, :7], n_seeds, axis=0))
+
+
 def test_convergence_analytic_descendant_free_distance(test, device, joint_type):
     with wp.ScopedDevice(device):
         n_problems = 2
@@ -822,6 +854,7 @@ for mode in ik.IKJacobianType:
     )
 add_function_test(TestIKModes, "test_joint_dof_mask_free_joint", test_joint_dof_mask_free_joint, devices)
 add_function_test(TestIKModes, "test_joint_dof_mask_validation", test_joint_dof_mask_validation, devices)
+add_function_test(TestIKModes, "test_sampler_free_base_joint_limits", test_sampler_free_base_joint_limits, devices)
 
 # Jacobian equality
 add_function_test(TestIKModes, "test_position_jacobian_compare", test_position_jacobian_compare, devices)

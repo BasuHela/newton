@@ -30,7 +30,11 @@ class IKOptimizer(StrEnum):
 
 
 class IKSampler(StrEnum):
-    """Sampling strategies used by :class:`~newton.ik.IKSolver` before optimization."""
+    """Sampling strategies used by :class:`~newton.ik.IKSolver` before optimization.
+
+    ``UNIFORM`` and ``ROBERTS`` sample only coordinates with finite joint limits. The other coordinates,
+    including those of free and ball joints, keep the input seed.
+    """
 
     NONE = "none"
     """Disable sampling and use the input seed as-is."""
@@ -93,6 +97,8 @@ def _sample_gauss_kernel(
 
 @wp.kernel
 def _sample_uniform_kernel(
+    joint_q_in: wp.array2d[wp.float32],
+    n_seeds: int,
     n_coords: int,
     joint_lower: wp.array[wp.float32],
     joint_upper: wp.array[wp.float32],
@@ -101,6 +107,7 @@ def _sample_uniform_kernel(
     joint_q_out: wp.array2d[wp.float32],
 ):
     expanded_idx = wp.tid()
+    problem_idx = expanded_idx // n_seeds
 
     for coord in range(n_coords):
         if joint_bounded[coord]:
@@ -112,12 +119,13 @@ def _sample_uniform_kernel(
             state = wp.rand_init(seed, offset)
             val = lo + wp.randf(state) * span
         else:
-            val = 0.0
+            val = joint_q_in[problem_idx, coord]
         joint_q_out[expanded_idx, coord] = val
 
 
 @wp.kernel
 def _sample_roberts_kernel(
+    joint_q_in: wp.array2d[wp.float32],
     n_seeds: int,
     n_coords: int,
     roberts_basis: wp.array[wp.float32],
@@ -127,6 +135,7 @@ def _sample_roberts_kernel(
     joint_q_out: wp.array2d[wp.float32],
 ):
     expanded_idx = wp.tid()
+    problem_idx = expanded_idx // n_seeds
     seed_idx = expanded_idx % n_seeds
 
     for coord in range(n_coords):
@@ -137,7 +146,7 @@ def _sample_roberts_kernel(
             basis = roberts_basis[coord]
             val = lo + wp.mod(float(seed_idx) * basis, 1.0) * span
         else:
-            val = 0.0
+            val = joint_q_in[problem_idx, coord]
         joint_q_out[expanded_idx, coord] = val
 
 
@@ -307,8 +316,19 @@ class IKSolver:
         base_idx_np = np.repeat(np.arange(self.n_problems, dtype=np.int32), self.n_seeds)
         self.problem_idx_expanded = wp.array(base_idx_np, dtype=wp.int32, device=self.device)
 
-        lower_np = model.joint_limit_lower.numpy()[: self.n_coords].astype(np.float32)
-        upper_np = model.joint_limit_upper.numpy()[: self.n_coords].astype(np.float32)
+        # Limits are stored per DOF. FREE, DISTANCE, and BALL joints have more coordinates than DOFs and stay unbounded.
+        lower_np = np.full(self.n_coords, -np.inf, dtype=np.float32)
+        upper_np = np.full(self.n_coords, np.inf, dtype=np.float32)
+        q_start_np = model.joint_q_start.numpy()
+        qd_start_np = model.joint_qd_start.numpy()
+        limit_lower_np = model.joint_limit_lower.numpy()
+        limit_upper_np = model.joint_limit_upper.numpy()
+        for j in range(model.joint_count):
+            coords = slice(q_start_np[j], q_start_np[j + 1])
+            dofs = slice(qd_start_np[j], qd_start_np[j + 1])
+            if coords.stop - coords.start == dofs.stop - dofs.start:
+                lower_np[coords] = limit_lower_np[dofs]
+                upper_np[coords] = limit_upper_np[dofs]
         span_np = upper_np - lower_np
         bounded_mask_np = (np.isfinite(lower_np) & np.isfinite(upper_np) & (np.abs(span_np) < 1.0e5)).astype(np.int32)
         lower_np = np.where(bounded_mask_np, lower_np, 0.0).astype(np.float32)
@@ -480,6 +500,8 @@ class IKSolver:
                 _sample_uniform_kernel,
                 dim=self.n_expanded,
                 inputs=[
+                    joint_q_in,
+                    self.n_seeds,
                     self.n_coords,
                     self.joint_lower,
                     self.joint_upper,
@@ -496,6 +518,7 @@ class IKSolver:
                 _sample_roberts_kernel,
                 dim=self.n_expanded,
                 inputs=[
+                    joint_q_in,
                     self.n_seeds,
                     self.n_coords,
                     self.roberts_basis,

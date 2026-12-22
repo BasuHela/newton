@@ -1,0 +1,1 @@
+Fix `IKSolver` seed sampling on models with free, distance, or ball joints, which gave later joints the limits of other joints. The `UNIFORM` and `ROBERTS` samplers now start coordinates without finite limits, such as the pose of a floating base, from the input seed instead of 0.
