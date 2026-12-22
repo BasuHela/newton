@@ -262,6 +262,43 @@ def test_d6_angular_joint_f_matches_featherstone(test: TestControlForce, device,
             np.testing.assert_allclose(joint_qd[1], joint_qd[0], atol=2.0e-3)
 
 
+def test_extended_slider_matches_featherstone(test: TestControlForce, device, solver_fn):
+    """A slider extended along a turning arm must load the arm as in generalized coordinates."""
+    x_axis = newton.ModelBuilder.JointDofConfig(axis=newton.Axis.X, armature=0.0)
+    y_axis = newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Y, armature=0.0, target_kd=50.0)
+    cases = (
+        # a torque on the arm turns the slider through the locked axes
+        ("prismatic", (1.0,), (20.0, 0.0)),
+        # a force on X acts across the extension along Y, whose drive damps the slider relative to the arm
+        ("d6", (0.2, 1.0), (0.0, 10.0, 0.0)),
+    )
+    for joint, extension, joint_f in cases:
+        with test.subTest(joint=joint):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            inertia = wp.mat33(np.diag([0.1, 0.2, 0.15]))
+            arm = builder.add_link(mass=1.0, inertia=inertia)
+            slider = builder.add_link(mass=1.0, inertia=inertia)
+            joints = [builder.add_joint_revolute(-1, arm, axis=newton.Axis.Z)]
+            if joint == "prismatic":
+                joints.append(builder.add_joint_prismatic(arm, slider, axis=x_axis))
+            else:
+                joints.append(builder.add_joint_d6(arm, slider, linear_axes=[x_axis, y_axis]))
+            builder.add_articulation(joints)
+            builder.joint_q[1:] = extension
+            builder.joint_qd[0] = 2.0
+            builder.color()
+            model = builder.finalize(device=device)
+
+            joint_qd = []
+            for make_solver in (solvers["featherstone"], solver_fn):
+                state = model.state()
+                newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                control = model.control()
+                control.joint_f.assign(np.array(joint_f, dtype=np.float32))
+                joint_qd.append(_step_d6_angular(model, make_solver(model), state, control).joint_qd.numpy())
+            np.testing.assert_allclose(joint_qd[1], joint_qd[0], atol=0.1)
+
+
 def test_featherstone_free_descendant_joint_f_world_wrench_preserves_public_frames(test: TestControlForce, device):
     """A descendant FREE world force should move in world coordinates while returned joint_qd stays parent-frame."""
     model, base, child = _build_rotated_parent_descendant_free_model(device, child_com=wp.vec3(0.2, -0.1, 0.05))
@@ -427,6 +464,20 @@ for device in devices:
                 devices=[device],
                 solver_fn=solver_fn,
             )
+
+    slider_solvers = {name: solver_fn for name, solver_fn in solvers.items() if name != "featherstone"}
+    slider_solvers["vbd"] = newton.solvers.SolverVBD
+    slider_solvers["vbd_damped"] = lambda model: newton.solvers.SolverVBD(model, rigid_joint_linear_kd=1.0e3)
+    for solver_name, solver_fn in slider_solvers.items():
+        if device.is_cuda and solver_name == "mujoco_cpu":
+            continue
+        add_function_test(
+            TestControlForce,
+            f"test_extended_slider_matches_featherstone_{solver_name}",
+            test_extended_slider_matches_featherstone,
+            devices=[device],
+            solver_fn=solver_fn,
+        )
 
 # Only test solvers that use apply_joint_forces with child transform
 child_xform_solvers = {

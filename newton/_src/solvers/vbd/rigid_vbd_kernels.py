@@ -1593,6 +1593,28 @@ def _point_force_to_body_torque_and_hessian(r: wp.vec3, force: wp.vec3, H_linear
 
 
 @wp.func
+def _joint_offset_rate(
+    X_wp: wp.transform,
+    X_wc: wp.transform,
+    X_wp_prev: wp.transform,
+    X_wc_prev: wp.transform,
+    dt: float,
+) -> wp.vec3:
+    """Rate of the anchor offset ``x_c - x_p`` relative to the parent frame, in world coordinates.
+
+    The free linear axes turn with the parent, so turning the whole joint must not change its coordinates.
+    """
+    C_vec = wp.transform_get_translation(X_wc) - wp.transform_get_translation(X_wp)
+    C_vec_prev = wp.transform_get_translation(X_wc_prev) - wp.transform_get_translation(X_wp_prev)
+    q_wp = wp.transform_get_rotation(X_wp)
+    q_wp_prev = wp.transform_get_rotation(X_wp_prev)
+    u_prev = wp.quat_rotate_inv(q_wp_prev, C_vec_prev)
+    # Zero for a parent that does not turn, without the rounding of a rotation round trip.
+    turned = wp.quat_rotate(q_wp, u_prev) - wp.quat_rotate(q_wp_prev, u_prev)
+    return (C_vec - C_vec_prev - turned) / dt
+
+
+@wp.func
 def evaluate_linear_constraint_force_hessian(
     X_wp: wp.transform,
     X_wc: wp.transform,
@@ -1637,14 +1659,15 @@ def evaluate_linear_constraint_force_hessian(
     x_p = wp.transform_get_translation(X_wp)
     x_c = wp.transform_get_translation(X_wc)
 
+    C_vec = x_c - x_p
     if is_parent:
         com_w = wp.transform_point(parent_pose, parent_com)
-        r = x_p - com_w
+        # Free linear axes slide the child anchor along the parent, and the parent reaction with it.
+        r = x_p + (C_vec - P * C_vec) - com_w
     else:
         com_w = wp.transform_point(child_pose, child_com)
         r = x_c - com_w
 
-    C_vec = x_c - x_p
     C_stab = C_vec - alpha * C0_lin
     C_perp = P * C_stab
     joint_primal_k, lambda_eff = _material_force_terms(solve_weight, material_k, lambda_lin)
@@ -1654,14 +1677,9 @@ def evaluate_linear_constraint_force_hessian(
 
     K_eff = joint_primal_k * P
     if damping > 0.0:
-        inv_dt = 1.0 / dt
-
-        x_p_prev = wp.transform_get_translation(X_wp_prev)
-        x_c_prev = wp.transform_get_translation(X_wc_prev)
-        C_vec_prev = x_c_prev - x_p_prev
-        dC_dt_perp = P * ((C_vec - C_vec_prev) * inv_dt)
+        dC_dt_perp = P * _joint_offset_rate(X_wp, X_wc, X_wp_prev, X_wc_prev, dt)
         f_attachment = f_attachment + damping * dC_dt_perp
-        K_eff = K_eff + (damping * inv_dt) * P
+        K_eff = K_eff + (damping / dt) * P
 
     H_ll = K_eff
     force = f_attachment if is_parent else -f_attachment
@@ -3469,11 +3487,7 @@ def evaluate_joint_force_hessian(
             axis_w = wp.normalize(wp.quat_rotate(q_wp, axis_local))
 
             d_along = wp.dot(C_vec, axis_w)
-            x_p_prev = wp.transform_get_translation(X_wp_prev)
-            x_c_prev = wp.transform_get_translation(X_wc_prev)
-            C_vec_prev = x_c_prev - x_p_prev
-            dC_dt = (C_vec - C_vec_prev) * inv_dt
-            dd_dt = wp.dot(dC_dt, axis_w)
+            dd_dt = wp.dot(_joint_offset_rate(X_wp, X_wc, X_wp_prev, X_wc_prev, dt), axis_w)
 
             f_scalar, H_scalar = _eval_joint_axis_drive_limit(
                 axis_dl,
@@ -3489,10 +3503,9 @@ def evaluate_joint_force_hessian(
             if H_scalar > 0.0:
                 if is_parent_body:
                     com_w = wp.transform_point(parent_pose, parent_com)
-                    r = x_p - com_w
                 else:
                     com_w = wp.transform_point(child_pose, child_com)
-                    r = x_c - com_w
+                r = x_c - com_w
 
                 force_drive, torque_drive, Hll_drive, Hal_drive, Haa_drive = apply_linear_drive_limit_force(
                     axis_w, r, is_parent_body, f_scalar, H_scalar
@@ -3592,18 +3605,14 @@ def evaluate_joint_force_hessian(
             x_c = wp.transform_get_translation(X_wc)
             C_vec = x_c - x_p
             q_wp_rot = q_wp
-            x_p_prev = wp.transform_get_translation(X_wp_prev)
-            x_c_prev = wp.transform_get_translation(X_wc_prev)
-            C_vec_prev = x_c_prev - x_p_prev
             inv_dt = 1.0 / dt
-            dC_dt = (C_vec - C_vec_prev) * inv_dt
+            dC_dt = _joint_offset_rate(X_wp, X_wc, X_wp_prev, X_wc_prev, dt)
 
             if is_parent_body:
                 com_w = wp.transform_point(parent_pose, parent_com)
-                r_drive = x_p - com_w
             else:
                 com_w = wp.transform_point(child_pose, child_com)
-                r_drive = x_c - com_w
+            r_drive = x_c - com_w
 
             target_q_base = joint_target_q_start[joint_index]
             for li in range(3):
@@ -6953,9 +6962,7 @@ def update_duals_joint(
         if has_drive or has_limits:
             axis_w_dl = wp.normalize(wp.quat_rotate(q_wp, joint_axis[qd_start]))
             d_along = wp.dot(C_vec, axis_w_dl)
-            x_p_prev = wp.transform_get_translation(X_wp_prev)
-            x_c_prev = wp.transform_get_translation(X_wc_prev)
-            rate = wp.dot((C_vec - (x_c_prev - x_p_prev)) / dt, axis_w_dl)
+            rate = wp.dot(_joint_offset_rate(X_wp, X_wc, X_wp_prev, X_wc_prev, dt), axis_w_dl)
             _update_joint_axis_drive_limit_state(
                 axis_dl,
                 d_along,
@@ -6983,9 +6990,6 @@ def update_duals_joint(
         x_p = wp.transform_get_translation(X_wp)
         x_c = wp.transform_get_translation(X_wc)
         C_vec = x_c - x_p
-        x_p_prev = wp.transform_get_translation(X_wp_prev)
-        x_c_prev = wp.transform_get_translation(X_wc_prev)
-        C_vec_prev = x_c_prev - x_p_prev
         if lin_count < 3:
             C_vec_perp = P_lin * C_vec
             # P_lin rotates with the parent; re-project stored lambda into the current
@@ -7052,7 +7056,7 @@ def update_duals_joint(
                     _update_joint_axis_drive_limit_state(
                         axis_dl,
                         wp.dot(C_vec, axis_w_dl),
-                        wp.dot((C_vec - C_vec_prev) / dt, axis_w_dl),
+                        wp.dot(_joint_offset_rate(X_wp, X_wc, X_wp_prev, X_wc_prev, dt), axis_w_dl),
                         has_drive,
                         has_limits,
                         dof_idx,

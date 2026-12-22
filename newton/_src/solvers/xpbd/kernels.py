@@ -827,13 +827,14 @@ def apply_joint_forces(
         pose_p = body_q[id_p]
         X_wp = pose_p * X_wp
         com_p = body_com[id_p]
-    r_p = wp.transform_get_translation(X_wp) - wp.transform_point(pose_p, com_p)
 
     # child transform and moment arm
     pose_c = body_q[id_c]
     X_wc = pose_c * X_cj
     com_c = body_com[id_c]
     r_c = wp.transform_get_translation(X_wc) - wp.transform_point(pose_c, com_c)
+    # Linear axes slide the child anchor along the parent, so the parent reacts at the child anchor.
+    r_p = wp.transform_get_translation(X_wc) - wp.transform_point(pose_p, com_p)
 
     # # local joint rotations
     # q_p = wp.transform_get_rotation(X_wp)

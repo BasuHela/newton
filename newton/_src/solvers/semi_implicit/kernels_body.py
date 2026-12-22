@@ -336,18 +336,20 @@ def eval_body_joints(
     w_p = wp.vec3()
     v_p = wp.vec3()
 
+    X_wc = body_q[c_child] * X_cj
+
     # parent transform and moment arm
     if c_parent >= 0:
         X_wp = body_q[c_parent] * X_wp
-        r_p = wp.transform_get_translation(X_wp) - wp.transform_point(body_q[c_parent], body_com[c_parent])
+        # Linear axes slide the child anchor along the parent, so the parent reacts at the child anchor.
+        r_p = wp.transform_get_translation(X_wc) - wp.transform_point(body_q[c_parent], body_com[c_parent])
 
         twist_p = body_qd[c_parent]
 
         w_p = wp.spatial_bottom(twist_p)
         v_p = wp.spatial_top(twist_p) + wp.cross(w_p, r_p)
 
-    # child transform and moment arm
-    X_wc = body_q[c_child] * X_cj
+    # child moment arm
     r_c = wp.transform_get_translation(X_wc) - wp.transform_point(body_q[c_child], body_com[c_child])
 
     twist_c = body_qd[c_child]
